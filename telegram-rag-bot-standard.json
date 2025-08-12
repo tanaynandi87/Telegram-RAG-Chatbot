@@ -1,0 +1,489 @@
+{
+  "name": "Telegram RAG Bot (Standard Nodes)",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "telegram-trigger",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.message.text }}",
+              "operation": "notEmpty"
+            }
+          ]
+        }
+      },
+      "id": "check-message",
+      "name": "Check Message",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "apiKey",
+        "resource": "embedding",
+        "text": "={{ $json.message.text }}",
+        "options": {}
+      },
+      "id": "create-embedding",
+      "name": "Create Embedding",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        680,
+        200
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "openai-credentials",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "https://{{ $env.PINECONE_INDEX_NAME }}-{{ $env.PINECONE_INDEX_NAME }}.svc.{{ $env.PINECONE_ENVIRONMENT }}.pinecone.io/query",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Api-Key",
+              "value": "={{ $env.PINECONE_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "vector",
+              "value": "={{ $json.data[0].embedding }}"
+            },
+            {
+              "name": "topK",
+              "value": "5"
+            },
+            {
+              "name": "includeMetadata",
+              "value": "true"
+            },
+            {
+              "name": "includeValues",
+              "value": "false"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "query-pinecone",
+      "name": "Query Pinecone via HTTP",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        900,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract relevant context from Pinecone results\nconst query = $('Telegram Trigger').item.json.message.text;\nconst pineconeResults = $input.first().json.matches || [];\n\n// Build context from retrieved documents\nlet context = '';\nlet sources = [];\n\nif (pineconeResults.length > 0) {\n  context = pineconeResults.map(match => {\n    const content = match.metadata?.content || match.metadata?.text || '';\n    const source = match.metadata?.source || 'Unknown';\n    const score = match.score;\n    \n    if (score > 0.7) { // Only use high-confidence matches\n      sources.push(source);\n      return content;\n    }\n    return '';\n  }).filter(text => text.length > 0).join('\\n\\n');\n}\n\n// Create prompt for AI model\nlet prompt;\nif (context) {\n  prompt = `Based on the following context, please answer the question. If the context doesn't contain enough information to answer the question, say so politely.\\n\\nContext:\\n${context}\\n\\nQuestion: ${query}\\n\\nAnswer:`;\n} else {\n  prompt = `Please answer the following question. If you don't have enough information, say so politely.\\n\\nQuestion: ${query}\\n\\nAnswer:`;\n}\n\nreturn {\n  prompt,\n  context,\n  query,\n  pineconeResults,\n  sources,\n  hasContext: context.length > 0\n};"
+      },
+      "id": "build-context",
+      "name": "Build Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "apiKey",
+        "resource": "chat",
+        "model": "gpt-3.5-turbo",
+        "messages": "=[{\n  \"role\": \"system\",\n  \"content\": \"You are a helpful AI assistant. Answer questions based on the provided context when available. Be concise, accurate, and helpful. If using context, mention the sources briefly.\"\n}, {\n  \"role\": \"user\",\n  \"content\": \"={{ $json.prompt }}\"\n}]",
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 500
+        }
+      },
+      "id": "openai-chat",
+      "name": "OpenAI Chat",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        1340,
+        200
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "openai-credentials",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Format response with sources if available\nconst response = $input.first().json.choices[0].message.content;\nconst context = $('Build Context').item.json;\n\nlet formattedResponse = response;\n\nif (context.hasContext && context.sources.length > 0) {\n  const uniqueSources = [...new Set(context.sources)];\n  formattedResponse += `\\n\\n📚 *Sources:* ${uniqueSources.join(', ')}`;\n}\n\nreturn {\n  formattedResponse,\n  originalResponse: response,\n  context: context\n};"
+      },
+      "id": "format-response",
+      "name": "Format Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "={{ $json.formattedResponse }}",
+        "additionalFields": {
+          "parseMode": "Markdown"
+        }
+      },
+      "id": "send-telegram",
+      "name": "Send Telegram Message",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [
+        1780,
+        200
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "telegram-credentials",
+          "name": "Telegram Bot API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Process incoming message for storage\nconst message = $input.first().json.message;\nconst text = message.text;\nconst embedding = $('Create Embedding').item.json.data[0].embedding;\n\n// Determine if message should be stored\nconst shouldStore = text.length > 10 && \n                   !text.startsWith('/') && \n                   !text.startsWith('http') &&\n                   text.length < 1000; // Avoid storing very long messages\n\nif (shouldStore) {\n  // Create vector for storage\n  const vector = {\n    id: `msg_${Date.now()}_${message.chat.id}`,\n    values: embedding,\n    metadata: {\n      content: text,\n      chatId: message.chat.id,\n      userId: message.from.id,\n      username: message.from.username || 'Unknown',\n      timestamp: new Date().toISOString(),\n      type: 'user_message',\n      source: 'telegram_chat',\n      language: message.from.language_code || 'en'\n    }\n  };\n  \n  return {\n    vectors: [vector],\n    metadata: vector.metadata\n  };\n}\n\nreturn null;"
+      },
+      "id": "prepare-storage",
+      "name": "Prepare for Storage",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json }}",
+              "operation": "notEmpty"
+            }
+          ]
+        }
+      },
+      "id": "check-storage",
+      "name": "Check if Should Store",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://{{ $env.PINECONE_INDEX_NAME }}-{{ $env.PINECONE_INDEX_NAME }}.svc.{{ $env.PINECONE_ENVIRONMENT }}.pinecone.io/vectors/upsert",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Api-Key",
+              "value": "={{ $env.PINECONE_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "vectors",
+              "value": "={{ $json.vectors }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "upsert-pinecone",
+      "name": "Upsert to Pinecone via HTTP",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1340,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log the interaction for monitoring and analytics\nconst message = $('Telegram Trigger').item.json.message;\nconst response = $('Format Response').item.json.originalResponse;\nconst context = $('Build Context').item.json;\nconst storage = $('Prepare for Storage').item.json;\n\nconst logData = {\n  timestamp: new Date().toISOString(),\n  chatId: message.chat.id,\n  userId: message.from.id,\n  username: message.from.username || 'Unknown',\n  query: message.text,\n  response: response,\n  responseLength: response.length,\n  contextUsed: context.hasContext,\n  contextLength: context.context.length,\n  sources: context.sources,\n  stored: storage !== null,\n  queryLength: message.text.length,\n  processingTime: Date.now() - new Date(message.date * 1000).getTime()\n};\n\nconsole.log('Chat Interaction Log:', JSON.stringify(logData, null, 2));\n\n// You could also send this to a database or analytics service\nreturn {\n  success: true,\n  logData,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-interaction",
+      "name": "Log Interaction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Handle commands and special messages\nconst message = $input.first().json.message;\nconst text = message.text;\n\n// Check for commands\nif (text.startsWith('/')) {\n  const command = text.split(' ')[0].toLowerCase();\n  \n  switch (command) {\n    case '/start':\n      return {\n        isCommand: true,\n        response: '🤖 *Welcome to the RAG Bot!*\\n\\nI can answer questions using my knowledge base. Just ask me anything!\\n\\nCommands:\\n/help - Show this help message\\n/status - Check bot status\\n/info - Get information about me'\n      };\n    case '/help':\n      return {\n        isCommand: true,\n        response: '📚 *RAG Bot Help*\\n\\nI use Retrieval-Augmented Generation to provide accurate answers:\\n\\n1. Your question is converted to a vector\\n2. I search my knowledge base for relevant information\\n3. I generate an answer using that context\\n\\nJust ask me anything!';\n      };\n    case '/status':\n      return {\n        isCommand: true,\n        response: '✅ *Bot Status: Online*\\n\\nAll systems operational. Ready to help!';\n      };\n    case '/info':\n      return {\n        isCommand: true,\n        response: 'ℹ️ *Bot Information*\\n\\n• Powered by OpenAI GPT-3.5\\n• Knowledge base: Pinecone Vector DB\\n• Framework: N8N Workflow Automation\\n• Type: RAG (Retrieval-Augmented Generation)';\n      };\n    default:\n      return {\n        isCommand: false,\n        response: null\n      };\n  }\n}\n\nreturn {\n  isCommand: false,\n  response: null\n};"
+      },
+      "id": "command-handler",
+      "name": "Command Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.isCommand }}",
+              "operation": "equals",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "check-command",
+      "name": "Check if Command",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        900,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "={{ $json.response }}",
+        "additionalFields": {
+          "parseMode": "Markdown"
+        }
+      },
+      "id": "send-command-response",
+      "name": "Send Command Response",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        500
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "telegram-credentials",
+          "name": "Telegram Bot API"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Check Message",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Command Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Message": {
+      "main": [
+        [
+          {
+            "node": "Create Embedding",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Prepare for Storage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Embedding": {
+      "main": [
+        [
+          {
+            "node": "Query Pinecone via HTTP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query Pinecone via HTTP": {
+      "main": [
+        [
+          {
+            "node": "Build Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Context": {
+      "main": [
+        [
+          {
+            "node": "OpenAI Chat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat": {
+      "main": [
+        [
+          {
+            "node": "Format Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Response": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare for Storage": {
+      "main": [
+        [
+          {
+            "node": "Check if Should Store",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check if Should Store": {
+      "main": [
+        [
+          {
+            "node": "Upsert to Pinecone via HTTP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert to Pinecone via HTTP": {
+      "main": [
+        [
+          {
+            "node": "Log Interaction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Command Handler": {
+      "main": [
+        [
+          {
+            "node": "Check if Command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check if Command": {
+      "main": [
+        [
+          {
+            "node": "Send Command Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z",
+      "id": "telegram-rag-bot",
+      "name": "Telegram RAG Bot"
+    }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2024-01-01T00:00:00.000Z",
+  "versionId": "3"
+}
